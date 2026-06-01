@@ -448,14 +448,14 @@ impl TryFrom<GenerateContentResponse> for completion::CompletionResponse<Generat
             })?
             .parts
             .iter()
-            .map(
+            .filter_map(
                 |Part {
                      thought,
                      thought_signature,
                      part,
                      ..
                  }| {
-                    Ok(match part {
+                    Some(Ok(match part {
                         PartKind::Text(text) => {
                             if let Some(thought) = thought
                                 && *thought
@@ -480,9 +480,9 @@ impl TryFrom<GenerateContentResponse> for completion::CompletionResponse<Generat
                                     )
                                 }
                                 _ => {
-                                    return Err(CompletionError::ResponseError(format!(
+                                    return Some(Err(CompletionError::ResponseError(format!(
                                         "Unsupported media type {mime_type:?}"
-                                    )));
+                                    ))));
                                 }
                             }
                         }
@@ -498,12 +498,13 @@ impl TryFrom<GenerateContentResponse> for completion::CompletionResponse<Generat
                                 .with_signature(thought_signature.clone()),
                             )
                         }
+                        PartKind::ToolCall(_) | PartKind::ToolResponse(_) => return None,
                         _ => {
-                            return Err(CompletionError::ResponseError(
+                            return Some(Err(CompletionError::ResponseError(
                                 "Response did not contain a message or tool call".into(),
-                            ));
+                            )));
                         }
-                    })
+                    }))
                 },
             )
             .collect::<Result<Vec<_>, _>>()?;
@@ -742,6 +743,8 @@ pub mod gemini_api_types {
         FileData(FileData),
         ExecutableCode(ExecutableCode),
         CodeExecutionResult(CodeExecutionResult),
+        ToolCall(Value),
+        ToolResponse(Value),
     }
 
     // This default instance is primarily so we can easily fill in the optional fields of `Part`

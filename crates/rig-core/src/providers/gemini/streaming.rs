@@ -265,6 +265,10 @@ where
                                             .with_signature(thought_signature)
                                     ));
                                 },
+                                Part {
+                                    part: PartKind::ToolCall(_) | PartKind::ToolResponse(_),
+                                    ..
+                                } => {},
                                 part => {
                                     tracing::warn!(?part, "Unsupported response type with streaming");
                                 }
