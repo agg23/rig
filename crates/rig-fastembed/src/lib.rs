@@ -8,7 +8,7 @@
 //! The root `rig` facade re-exports this crate as `rig::fastembed` when one of
 //! its Fastembed features is enabled.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{error::Error as StdError, fmt};
 
 pub use fastembed::EmbeddingModel as FastembedModel;
@@ -126,7 +126,7 @@ impl Client {
 
 #[derive(Clone)]
 pub struct EmbeddingModel {
-    embedder: Option<Arc<TextEmbedding>>,
+    embedder: Option<Arc<Mutex<TextEmbedding>>>,
     init_error: Option<FastembedError>,
     pub model: FastembedModel,
     ndims: usize,
@@ -135,12 +135,12 @@ pub struct EmbeddingModel {
 impl EmbeddingModel {
     #[cfg(feature = "hf-hub")]
     pub fn new(model: &fastembed::EmbeddingModel, ndims: usize) -> Result<Self, FastembedError> {
-        let embedder = Arc::new(
+        let embedder = Arc::new(Mutex::new(
             TextEmbedding::try_new(
                 InitOptions::new(model.to_owned()).with_show_download_progress(true),
             )
             .map_err(|err| FastembedError::Initialization(err.to_string()))?,
-        );
+        ));
 
         Ok(Self {
             embedder: Some(embedder),
@@ -161,7 +161,7 @@ impl EmbeddingModel {
         )
         .map_err(|err| FastembedError::Initialization(err.to_string()))?;
 
-        let embedder = Arc::new(fastembed_embedding_model);
+        let embedder = Arc::new(Mutex::new(fastembed_embedding_model));
 
         Ok(Self {
             embedder: Some(embedder),
@@ -205,11 +205,12 @@ impl embeddings::EmbeddingModel for EmbeddingModel {
 
         let documents_as_strings: Vec<String> = documents.into_iter().collect();
 
+        let mut embedder = embedder
+            .lock()
+            .map_err(|err| EmbeddingError::ProviderError(err.to_string()))?;
+
         let documents_as_vec = embedder
-            .embed(
-                documents_as_strings.iter().map(String::as_str).collect(),
-                None,
-            )
+            .embed(documents_as_strings.as_slice(), None)
             .map_err(|err| EmbeddingError::ProviderError(err.to_string()))?;
 
         let docs = documents_as_strings
