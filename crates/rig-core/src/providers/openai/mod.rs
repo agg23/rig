@@ -62,7 +62,25 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value) {
         }
 
         // This is also required by OpenAI's Responses API
+        // We record which properties were optional so that we can widen them to accept null later.
         // Source: https://platform.openai.com/docs/guides/structured-outputs#all-fields-must-be-required
+        let optional_properties: Vec<String> = match obj.get("properties") {
+            Some(Value::Object(properties)) => {
+                let required: std::collections::HashSet<&str> = obj
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|values| values.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+
+                properties
+                    .keys()
+                    .filter(|name| !required.contains(name.as_str()))
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
         if let Some(Value::Object(properties)) = obj.get("properties") {
             let prop_keys = properties.keys().cloned().map(Value::String).collect();
             obj.insert("required".to_string(), Value::Array(prop_keys));
@@ -81,6 +99,14 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value) {
         {
             for (_, prop_value) in props.iter_mut() {
                 sanitize_schema(prop_value);
+            }
+        }
+
+        if !optional_properties.is_empty() && let Some(properties) = obj.get_mut("properties") && let Value::Object(props) = properties {
+            for name in &optional_properties {
+                if let Some(prop_value) = props.get_mut(name) {
+                    allow_null(prop_value);
+                }
             }
         }
 
@@ -113,6 +139,57 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value) {
                 }
             }
         }
+    }
+}
+
+/// Widens a property schema so that it also accepts `null`.
+fn allow_null(schema: &mut serde_json::Value) {
+    use serde_json::Value;
+
+    // A `$ref` cannot carry sibling keywords, so the null has to sit beside it in an `anyOf` rather than in a `type`.
+    if matches!(schema, Value::Object(obj) if obj.contains_key("$ref")) {
+        let inner = schema.take();
+        *schema = serde_json::json!({ "anyOf": [inner, { "type": "null" }] });
+        return;
+    }
+
+    let Value::Object(obj) = schema else {
+        return;
+    };
+
+    if let Some(Value::Array(variants)) = obj.get_mut("anyOf") {
+        let has_null = variants
+            .iter()
+            .any(|variant| variant.get("type") == Some(&Value::String("null".to_string())));
+
+        if !has_null {
+            variants.push(serde_json::json!({ "type": "null" }));
+        }
+
+        return;
+    }
+
+    if let Some(constant) = obj.remove("const") {
+        obj.insert("enum".to_string(),  Value::Array(vec![constant, Value::Null]));
+    } else if let Some(Value::Array(values)) = obj.get_mut("enum")  && !values.iter().any(Value::is_null) {
+        values.push(Value::Null);
+    }
+
+    let widened = match obj.get("type") {
+        Some(Value::String(single)) => Some(Value::Array(vec![
+            Value::String(single.clone()),
+            Value::String("null".to_string()),
+        ])),
+        Some(Value::Array(types)) if !types.iter().any(|kind| kind == "null") => {
+            let mut types = types.clone();
+            types.push(Value::String("null".to_string()));
+            Some(Value::Array(types))
+        }
+        _ => None,
+    };
+
+    if let Some(types) = widened {
+        obj.insert("type".to_string(), types);
     }
 }
 
@@ -150,9 +227,9 @@ mod tests {
 
         sanitize_schema(&mut schema);
 
-        // $ref node should only contain "$ref", no "description"
+        // $ref node should only contain "$ref", no "description".
         let location = &schema["properties"]["location"];
-        assert_eq!(location, &json!({ "$ref": "#/$defs/Location" }));
+        assert_eq!(location, &json!({ "anyOf": [{ "$ref": "#/$defs/Location" }, { "type": "null" }] }));
 
         // The referenced $def should still be fully sanitized
         let location_def = &schema["$defs"]["Location"];
@@ -231,5 +308,120 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(inner_required.contains(&json!("value")));
+    }
+
+    #[test]
+    fn test_sanitize_widens_optional_properties_to_nullable() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "latitude": { "type": "number" },
+                "radius_meters": { "type": "number" }
+            },
+            "required": ["latitude"]
+        });
+
+        sanitize_schema(&mut schema);
+
+        assert_eq!(schema["required"], json!(["latitude", "radius_meters"]));
+        assert_eq!(schema["properties"]["latitude"]["type"], json!("number"));
+        assert_eq!(schema["properties"]["radius_meters"]["type"], json!(["number", "null"]));
+    }
+
+    #[test]
+    fn test_sanitize_adds_null_to_optional_enum_values() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["fact", "preference"]
+                }
+            },
+            "required": []
+        });
+
+        sanitize_schema(&mut schema);
+
+        let kind = &schema["properties"]["kind"];
+        assert_eq!(kind["type"], json!(["string", "null"]));
+        assert_eq!(kind["enum"], json!(["fact", "preference", null]));
+    }
+
+    #[test]
+    fn test_sanitize_widens_optional_const_into_enum() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": { "const": "fast", "description": "keep me" }
+            },
+            "required": []
+        });
+
+        sanitize_schema(&mut schema);
+
+        let mode = &schema["properties"]["mode"];
+        assert!(mode.get("const").is_none());
+        assert_eq!(mode["enum"], json!(["fast", null]));
+        assert_eq!(mode["description"], json!("keep me"));
+    }
+
+    #[test]
+    fn test_sanitize_adds_null_branch_to_optional_union() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "oneOf": [{ "type": "string" }, { "type": "number" }]
+                }
+            },
+            "required": []
+        });
+
+        sanitize_schema(&mut schema);
+
+        let variants = schema["properties"]["value"]["anyOf"].as_array().unwrap();
+        assert!(variants.contains(&json!({ "type": "null" })));
+    }
+
+    #[test]
+    fn test_sanitize_widened_optional_object_keeps_additional_properties() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "inner": {
+                    "type": "object",
+                    "properties": { "value": { "type": "string" } },
+                    "required": ["value"]
+                }
+            },
+            "required": []
+        });
+
+        sanitize_schema(&mut schema);
+
+        let inner = &schema["properties"]["inner"];
+        assert_eq!(inner["type"], json!(["object", "null"]));
+        assert_eq!(inner["additionalProperties"], json!(false));
+        assert_eq!(inner["properties"]["value"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn test_sanitize_is_idempotent_for_nullable_properties() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "note": { "type": ["string", "null"] }
+            },
+            "required": []
+        });
+
+        sanitize_schema(&mut schema);
+        sanitize_schema(&mut schema);
+
+        assert_eq!(
+            schema["properties"]["note"]["type"],
+            json!(["string", "null"])
+        );
     }
 }
